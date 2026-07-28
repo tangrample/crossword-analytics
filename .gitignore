@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+
+# Local SQLite data — not committed. It's a personal cache/backup; Supabase is the
+# durable store the dashboard reads from (see CLAUDE.md's architecture decision).
+crossword_history.db
+
+# One-off export dump made while troubleshooting the Supabase backfill — not
+# referenced by anything, safe to delete locally.
+solves_export.json
+
+# Secrets — never commit these. In CI they come from GitHub Actions repo secrets.
+.env

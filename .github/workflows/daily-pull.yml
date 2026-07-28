@@ -1,0 +1,33 @@
+name: Daily crossword pull
+
+on:
+  schedule:
+    # 11:00 UTC (~7am ET) — after the prior day's puzzle would have been solved and revealed.
+    # Adjust freely; there's no hard requirement on timing.
+    - cron: "0 11 * * *"
+  workflow_dispatch: {}  # allows manual "Run workflow" from the Actions tab for testing
+
+jobs:
+  pull:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Pull recent puzzles and sync to Supabase
+        env:
+          NYT_S_TOKEN: ${{ secrets.NYT_S_TOKEN }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          # A short trailing window, not the full history — this repo checkout has no
+          # persisted SQLite from previous runs, and doesn't need one: Supabase is the
+          # durable store (see CLAUDE.md), and pull_history.py's upsert is idempotent.
+          # A 7-day lookback (vs. just "yesterday") is a safety margin in case a prior
+          # run was skipped or failed.
+          START_DATE=$(date -u -d '7 days ago' +%F)
+          END_DATE=$(date -u +%F)
+          echo "Pulling $START_DATE .. $END_DATE"
+          python3 pull_history.py --start-date "$START_DATE" --end-date "$END_DATE"
