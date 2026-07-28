@@ -22,12 +22,10 @@ jobs:
           NYT_S_TOKEN: ${{ secrets.NYT_S_TOKEN }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          # A short trailing window, not the full history — this repo checkout has no
-          # persisted SQLite from previous runs, and doesn't need one: Supabase is the
-          # durable store (see CLAUDE.md), and pull_history.py's upsert is idempotent.
-          # A 7-day lookback (vs. just "yesterday") is a safety margin in case a prior
-          # run was skipped or failed.
-          START_DATE=$(date -u -d '7 days ago' +%F)
-          END_DATE=$(date -u +%F)
-          echo "Pulling $START_DATE .. $END_DATE"
-          python3 pull_history.py --start-date "$START_DATE" --end-date "$END_DATE"
+          # No --start-date: pull_history.py auto-detects it from Supabase's latest
+          # print_date (minus a small safety margin) so this always bridges the gap
+          # since the last successful sync, instead of a fixed window that could
+          # permanently miss days if a run is ever delayed or skipped. This repo
+          # checkout has no persisted SQLite between runs, and doesn't need one —
+          # Supabase is the durable store (see CLAUDE.md), and the upsert is idempotent.
+          python3 pull_history.py --end-date "$(date -u +%F)"

@@ -6,13 +6,17 @@ the crossword-analytics Supabase project (the store the real dashboard reads fro
 Usage:
     export NYT_S_TOKEN='...'                 # your NYT-S cookie value, extracted from browser dev tools
     export SUPABASE_SERVICE_ROLE_KEY='...'   # Supabase dashboard -> Settings -> API Keys -> Secret keys
-    python3 pull_history.py --start-date 2016-01-01 --end-date 2026-07-08
+    python3 pull_history.py                              # incremental: resumes from Supabase's latest print_date
+    python3 pull_history.py --start-date 2016-01-01       # explicit full historical pull
 
 Re-running is safe and cheap: puzzles already in the local SQLite database are skipped
-(cache), so only new/unknown puzzles get fetched from NYT's servers. After the NYT fetch
-step, the *entire* local solves table is synced up to Supabase in batches (a real upsert
-keyed on puzzle_id, so this is idempotent regardless of what Supabase already has) unless
-SUPABASE_SERVICE_ROLE_KEY is unset or --skip-supabase is passed.
+(cache), so only new/unknown puzzles get fetched from NYT's servers. If --start-date is
+omitted, it's auto-detected from Supabase's latest stored print_date (minus a small safety
+margin) so a scheduled run always bridges the gap since the last successful sync instead of
+using a fixed trailing window that can leave a permanent hole if a run is missed or delayed.
+After the NYT fetch step, the *entire* local solves table is synced up to Supabase in batches
+(a real upsert keyed on puzzle_id, so this is idempotent regardless of what Supabase already
+has) unless SUPABASE_SERVICE_ROLE_KEY is unset or --skip-supabase is passed.
 
 Only uses the Python standard library (urllib, sqlite3, argparse) so there's nothing to
 pip install.
@@ -49,6 +53,8 @@ DATE_FORMAT = "%Y-%m-%d"
 DEFAULT_RATE_LIMIT = 5  # requests per second, matches kesyog/crossword's etiquette default
 BATCH_DAYS = 100        # puzzles.json response is capped at 100 results per call
 SUPABASE_BATCH_SIZE = 500  # rows per upsert request
+CATCHUP_SAFETY_DAYS = 3  # overlap subtracted from Supabase's last-known date, in case of edge lag
+FALLBACK_LOOKBACK_DAYS = 30  # used only if Supabase's latest date can't be determined at all
 
 SOLVES_COLUMNS = [
     "puzzle_id", "print_date", "day_of_week", "publish_type", "author", "editor", "title",
@@ -214,6 +220,27 @@ def fetch_all_rows(conn):
     return rows
 
 
+def get_supabase_latest_print_date(service_key):
+    """Query Supabase for the most recent print_date already stored, so a run without
+    an explicit --start-date can pick up exactly where the last successful sync left
+    off (minus CATCHUP_SAFETY_DAYS of overlap) instead of using a fixed trailing window
+    that can leave a permanent gap if a run is missed or delayed. Returns None if the
+    table is empty or the request fails for any reason (caller falls back to a fixed
+    lookback window in that case)."""
+    url = f"{SUPABASE_SOLVES_ENDPOINT}?select=print_date&order=print_date.desc&limit=1"
+    headers = {"apikey": service_key, "authorization": f"Bearer {service_key}"}
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as e:
+        print(f"  ! Could not determine Supabase's latest print_date ({e}); falling back to a fixed lookback window.", file=sys.stderr)
+        return None
+    if not data:
+        return None
+    return datetime.datetime.strptime(data[0]["print_date"], DATE_FORMAT).date()
+
+
 def upsert_to_supabase(rows, service_key, batch_size=SUPABASE_BATCH_SIZE):
     """Upsert rows into the Supabase solves table via PostgREST, keyed on puzzle_id
     (the primary key). Uses Prefer: resolution=merge-duplicates so this is a true
@@ -245,7 +272,7 @@ def upsert_to_supabase(rows, service_key, batch_size=SUPABASE_BATCH_SIZE):
 
 def main():
     parser = argparse.ArgumentParser(description="Pull NYT Crossword solve history into SQLite")
-    parser.add_argument("--start-date", default="2016-01-01", help="YYYY-MM-DD, default 2016-01-01")
+    parser.add_argument("--start-date", default=None, help="YYYY-MM-DD. If omitted: auto-detected from Supabase's latest print_date (minus a safety margin) when SUPABASE_SERVICE_ROLE_KEY is set, else falls back to a fixed lookback window, else 2016-01-01 for a full historical pull with no Supabase configured at all")
     parser.add_argument("--end-date", default=datetime.date.today().strftime(DATE_FORMAT), help="YYYY-MM-DD, default today")
     parser.add_argument("--db", default="crossword_history.db", help="Path to SQLite database file")
     parser.add_argument("--rate-limit", type=float, default=DEFAULT_RATE_LIMIT, help="Requests/sec against NYT servers")
@@ -279,8 +306,25 @@ def main():
         print("ERROR: set the NYT_S_TOKEN environment variable to your NYT-S cookie value.", file=sys.stderr)
         sys.exit(1)
 
-    start_date = datetime.datetime.strptime(args.start_date, DATE_FORMAT).date()
     end_date = datetime.datetime.strptime(args.end_date, DATE_FORMAT).date()
+
+    if args.start_date:
+        start_date = datetime.datetime.strptime(args.start_date, DATE_FORMAT).date()
+    else:
+        service_key_for_lookup = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        latest = get_supabase_latest_print_date(service_key_for_lookup) if service_key_for_lookup else None
+        if latest:
+            start_date = latest - datetime.timedelta(days=CATCHUP_SAFETY_DAYS)
+            print(f"No --start-date given: resuming from Supabase's latest print_date ({latest}), "
+                  f"minus {CATCHUP_SAFETY_DAYS}-day safety margin -> {start_date}")
+        elif service_key_for_lookup:
+            start_date = end_date - datetime.timedelta(days=FALLBACK_LOOKBACK_DAYS)
+            print(f"No --start-date given and Supabase's latest print_date is unknown (empty table or "
+                  f"lookup failed): falling back to a {FALLBACK_LOOKBACK_DAYS}-day lookback -> {start_date}")
+        else:
+            start_date = datetime.datetime.strptime("2016-01-01", DATE_FORMAT).date()
+            print("No --start-date given and no SUPABASE_SERVICE_ROLE_KEY set: defaulting to a full "
+                  f"historical pull from {start_date}")
 
     print(f"Fetching puzzle overview for {start_date} .. {end_date} ({args.publish_type})")
     overview_results = fetch_puzzle_overview(cookie, start_date, end_date, args.publish_type)
@@ -292,6 +336,7 @@ def main():
 
     delay = 1.0 / args.rate_limit if args.rate_limit > 0 else 0
     fetched = 0
+    not_yet_available = 0
     for overview in to_fetch:
         pid = overview["puzzle_id"]
         try:
@@ -303,6 +348,15 @@ def main():
                     f"({overview['print_date']}) — NYT_S_TOKEN is likely missing/expired. "
                     "Re-extract it from a logged-in browser session (see CLAUDE.md)."
                 ) from e
+            if e.code == 404:
+                # Normal/expected for very recent puzzles — NYT's per-puzzle detail endpoint
+                # can lag behind actual play for a bit, regardless of whether it was solved.
+                # Not an error: nothing was inserted, so this puzzle_id stays "unknown" and
+                # will simply be retried on the next run once NYT's backend catches up.
+                print(f"  (puzzle {pid} on {overview['print_date']} not available yet from NYT — will retry next run)")
+                not_yet_available += 1
+                time.sleep(delay)
+                continue
             print(f"  ! HTTP {e.code} fetching puzzle {pid} ({overview['print_date']}): {e.read()[:200]}", file=sys.stderr)
             time.sleep(delay)
             continue
@@ -312,6 +366,9 @@ def main():
         if fetched % 20 == 0:
             print(f"  ...{fetched}/{len(to_fetch)} fetched")
         time.sleep(delay)
+
+    if not_yet_available:
+        print(f"{not_yet_available} puzzle(s) skipped as not-yet-available (not an error).")
 
     print(f"Done. Fetched {fetched} new puzzles. Database: {os.path.abspath(args.db)}")
 

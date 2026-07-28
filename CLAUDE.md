@@ -57,6 +57,47 @@
     mockup iteration" / "Slide 2 simplified" entries below for the finalized design), GitHub Pages
     deploy. Branding (Gridly, tentative) still not locked in — see below, unchanged.
 
+- **Local git repo initialized + GitHub Actions workflow written (same session, later).** Picked
+  up the "GitHub repo creation" and "Actions workflow" items from directly above.
+  1. **Auth-failure fast-fail added to `pull_history.py`**, closing the outstanding requirement
+     from the 2026-07-08 planning notes ("pull script needs to fail loudly/distinctly on 401/403").
+     New `NytAuthError` exception is raised (instead of the old log-and-continue behavior) when NYT
+     returns 401/403 from either the overview or per-puzzle detail endpoint. `main()` is now
+     wrapped so this exception prints a distinct `AUTH ERROR: ...` line and exits with code 2 — in
+     CI this makes an expired `NYT_S_TOKEN` trigger GitHub's default workflow-failure email instead
+     of the run silently completing having fetched nothing. Other (non-auth) HTTP errors keep the
+     old log-and-skip behavior.
+  2. **`.github/workflows/daily-pull.yml` added**: daily cron (11:00 UTC, arbitrary — easy to
+     change) plus `workflow_dispatch` for manual test runs. Deliberately does **not** persist
+     SQLite between CI runs — each run just pulls a rolling 7-day trailing window (safety margin
+     over "just yesterday" in case a prior run was skipped) and syncs straight to Supabase, relying
+     on Supabase being the durable store and `upsert_to_supabase`'s idempotency. No pip installs
+     (stdlib-only), so the workflow only needs `actions/setup-python`, no `requirements.txt`.
+  3. Added `.gitignore` (excludes `crossword_history.db` — intentionally never committed, it's a
+     personal local cache/backup, not meant to be under version control — plus the stray
+     `solves_export.json` and `__pycache__/`) and a short `README.md` (setup steps, env vars, local
+     usage, what the Actions workflow does).
+  4. **`git init`'d directly in the project folder from the sandbox**, using the same
+     `GIT_INDEX_FILE=/tmp/...` workaround documented in BeeBot's CLAUDE.md ("Agent sandbox + git")
+     to route around the delete-protection that blocks git's own lock/tmp-file cleanup. Same
+     symptom hit here too: after the commit, plain `git status`/`git diff HEAD` showed all 6
+     committed files as "deleted"/"untracked" — confirmed via `git show HEAD:<path>` diffed against
+     the on-disk file (byte-for-byte match for `pull_history.py`, `README.md`, `.gitignore`) that
+     this is the same phantom-stale-index artifact, not a real problem. One commit exists locally
+     (`341bc58`, 6 files: `.github/workflows/daily-pull.yml`, `.gitignore`, `CLAUDE.md`,
+     `README.md`, `pull_history.py`, `schema.sql`) — **not yet pushed anywhere**, since the sandbox
+     has no GitHub credentials (same constraint as BeeBot).
+  - **Still to do, from the user's own machine** (sandbox cannot do any of this — no GitHub
+    credentials available to it): create a new GitHub repo (empty, no README/gitignore template —
+    this local repo already has both) under the user's account, e.g. `tangrample/crossword-analytics`;
+    add `NYT_S_TOKEN` and `SUPABASE_SERVICE_ROLE_KEY` as repo secrets (Settings → Secrets and
+    variables → Actions) so the workflow can authenticate; then from Terminal in
+    `~/Desktop/AI-projects/crossword-analytics`: `git remote add origin <repo-url>` and
+    `git push -u origin main`. After the first push, worth doing one manual "Run workflow" from the
+    Actions tab to confirm the daily pull actually succeeds end-to-end before trusting the schedule.
+  - Also still outstanding, unchanged: real dashboard build, GitHub Pages deploy, branding
+    (Gridly, tentative) not locked in.
+
 ## Branding (tentative as of 2026-07-09 — NOT locked in)
 Leading candidate: **Gridly**, with a friendly personified grid-square mascot (same spirit as
 Spelling Bee's BeeBot bee icon), not a literal crossword-grid pattern or a trophy/star motif.
